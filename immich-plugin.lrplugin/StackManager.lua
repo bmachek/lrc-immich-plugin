@@ -20,9 +20,9 @@ StackManager = {}
 function StackManager.uploadOneAssetOrReplace(immich, photo, path, visibility)
     local existingId = immich:checkIfAssetExistsEnhanced(photo)
     if existingId == nil then
-        return immich:uploadAsset(path, visibility)
+        return immich:uploadAsset(path, visibility, photo)
     else
-        return immich:replaceAsset(existingId, path, visibility)
+        return immich:replaceAsset(existingId, path, visibility, photo)
     end
 end
 
@@ -279,7 +279,7 @@ function StackManager.processPhotoWithStack(immich, rendition, editedAssetId, ex
     -- and with deviceAssetId/deviceId removed from Immich there is no safe way to
     -- resolve a prior upload of it. Upload fresh — a re-export may create a duplicate
     -- original rather than risk resolving (and later trashing) a foreign asset.
-    local originalAssetId = immich:uploadAsset(originalPath, visibility)
+    local originalAssetId = immich:uploadAsset(originalPath, visibility, photo)
 
     if not originalAssetId then
         return editedAssetId, "Failed to upload original file"

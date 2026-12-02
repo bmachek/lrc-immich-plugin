@@ -32,6 +32,50 @@ Currently, I am looking for co-maintainers, since I've got too many projects at 
 
 ---
 
+## Optional authoritative Lightroom synchronization
+
+In **Plug-in Manager → Lightroom as source of truth**, these options are off by default:
+
+- **Synchronize ALL Lightroom keywords and their hierarchy** includes keywords and parent groups
+  whose *Include on Export* setting is disabled. Uploads carry an XMP sidecar containing full
+  keyword paths; an API reconciliation removes obsolete assignments after ingest/replacement.
+  Existing video keyword behavior remains unchanged when this option is off.
+- **Mirror the entire catalog tag list** additionally creates all catalog groups (including unused
+  groups) and deletes **every tag in the authenticated Immich account that is absent from the
+  current catalog**. Use only with a dedicated Immich account and one authoritative catalog.
+  Tags created manually or by other importers are not preserved in this mode.
+- **Share one primary image across this plugin's publish services** uses one primary asset for a
+  Lightroom photo across participating services targeting the same server and authenticated
+  owner. The most recently published rendition replaces that shared image in all its albums.
+  Leave this off to retain separate watermarked/full-resolution service versions. Publish each
+  participating service once to register its destination; unknown destinations are not shared.
+  Original/secondary stack uploads and different Lightroom virtual copies remain distinct.
+
+Synchronization runs during export/publish, not continuously. Asset and keyword caches are
+scoped to the catalog, server and authenticated owner. Metadata and sidecar queues remain
+running; incomplete API operations are reported as publication failures. Full keyword sync
+requires access to tag APIs and the metadata/sidecar job status APIs (`GET /jobs`). Keywords
+containing `/` are rejected because Immich uses that character as the hierarchy separator.
+
+This does not heuristically merge existing duplicates or modify originals on disk. Before
+turning on account-wide tag mirroring, make a backup and confirm that the catalog is the
+intended source of truth for that Immich account.
+
+## Development checks
+
+Run the offline regression suite from the repository root:
+
+```sh
+lua5.1 tests/run.lua
+stylua --check immich-plugin.lrplugin
+luacheck immich-plugin.lrplugin
+```
+
+The tests use mocked Lightroom SDK/Immich calls and require no account or image data.
+The pull-request workflow runs the Lua suite alongside formatting and lint checks.
+
+---
+
 ## Screenshot
 
 ![Publish Service settings](docs/screenshots/publisher.png)

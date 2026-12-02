@@ -1,3 +1,4 @@
+local TagSync = require("TagSync")
 require("ImmichAPI")
 require("StackManager")
 require("UploadHelpers")
@@ -254,7 +255,7 @@ local function processOnePhotoGroup(
             else
                 -- Stack secondaries have no stored ID and no safe way to resolve a prior
                 -- upload now that deviceAssetId is gone; upload fresh.
-                id, errReason = immich:uploadAsset(item.path, visibility)
+                id, errReason = immich:uploadAsset(item.path, visibility, photo)
             end
             UploadHelpers.safeDeleteTempFile(item.path)
             if not id then
@@ -317,7 +318,7 @@ local function processOnePhotoGroup(
                 local originalPath = StackManager.getOriginalFilePath(photo)
                 if originalPath then
                     -- Original is a stack secondary; upload fresh (no stored ID to dedup against).
-                    local origId = immich:uploadAsset(originalPath, visibility)
+                    local origId = immich:uploadAsset(originalPath, visibility, photo)
                     if origId then
                         if not immich:createStack({ id, origId }) then
                             table.insert(stackWarnings, filename .. ": failed to create original+export stack")
@@ -440,9 +441,9 @@ local function processSingleRenditionRenditions(
                     log:info("single-rendition [" .. photo:getFormattedMetadata("fileName") .. "]: uploading original")
                     local id, errReason
                     if existingId == nil then
-                        id, errReason = immich:uploadAsset(originalPath, visibility)
+                        id, errReason = immich:uploadAsset(originalPath, visibility, photo)
                     else
-                        id, errReason = immich:replaceAsset(existingId, originalPath, visibility)
+                        id, errReason = immich:replaceAsset(existingId, originalPath, visibility, photo)
                     end
                     if not id then
                         table.insert(
@@ -471,7 +472,7 @@ local function processSingleRenditionRenditions(
                                         .. "]: uploading edited export"
                                 )
                                 -- Edited export is a stack secondary; upload fresh (no stored ID to dedup against).
-                                local exportId = immich:uploadAsset(pathOrMessage, visibility)
+                                local exportId = immich:uploadAsset(pathOrMessage, visibility, photo)
                                 if exportId then
                                     primaryId = exportId
                                     if not immich:createStack({ exportId, id }) then
@@ -506,9 +507,9 @@ local function processSingleRenditionRenditions(
                 local existingId = immich:checkIfAssetExistsEnhanced(photo)
                 local id, errReason
                 if existingId == nil then
-                    id, errReason = immich:uploadAsset(pathOrMessage, visibility)
+                    id, errReason = immich:uploadAsset(pathOrMessage, visibility, photo)
                 else
-                    id, errReason = immich:replaceAsset(existingId, pathOrMessage, visibility)
+                    id, errReason = immich:replaceAsset(existingId, pathOrMessage, visibility, photo)
                 end
                 if not id then
                     table.insert(
@@ -599,6 +600,7 @@ local function runExport(
         UploadHelpers.applyLrStacksInImmich(immich, exportedPrimaryByPhoto, stackWarnings)
     end
     UploadHelpers.applyVideoMetadataForAll(immich, exportedPrimaryByPhoto)
+    TagSync.finishPublish(immich, exportedPrimaryByPhoto, failures)
     return failures, stackWarnings, atLeastSomeSuccess, exportedPrimaryByPhoto
 end
 

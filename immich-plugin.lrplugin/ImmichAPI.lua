@@ -1,3 +1,5 @@
+local TagSync = require("TagSync")
+
 --[[
     ImmichAPI – Lua client for Immich server API.
     Handles connectivity, assets, albums, stacks, and HTTP request/response.
@@ -278,7 +280,11 @@ function ImmichAPI:checkConnectivity()
         return false
     end
     if headers.status == 200 then
-        -- log:trace('checkConnectivity: test OK.')
+        local user = safeDecodeJson(response, "checkConnectivity")
+        if not user or not user.id then
+            return false, "Invalid Immich account response"
+        end
+        self.userId = user.id
         return true
     else
         log:error("checkConnectivity: test failed.")
@@ -369,7 +375,7 @@ function ImmichAPI:getAssetUrl(id)
     return self.url .. "/photos/" .. id
 end
 
-function ImmichAPI:uploadAsset(pathOrMessage, visibility)
+function ImmichAPI:uploadAsset(pathOrMessage, visibility, photo)
     if Util.nilOrEmpty(pathOrMessage) then
         ErrorHandler.handleError("No filename given. Check logs.", "uploadAsset: pathOrMessage empty")
         return nil
@@ -405,7 +411,29 @@ function ImmichAPI:uploadAsset(pathOrMessage, visibility)
         table.insert(mimeChunks, { name = "visibility", value = visibility })
     end
 
-    local parsedResponse, errReason = self:doMultiPartPostRequest(apiPath, mimeChunks)
+    local sidecar
+    if TagSync.enabled() then
+        assert(photo, "Lightroom photo required for full keyword sync")
+        sidecar = TagSync.createSidecar(photo)
+        table.insert(mimeChunks, {
+            name = "sidecarData",
+            filePath = sidecar,
+            fileName = fileName .. ".xmp",
+            contentType = "application/rdf+xml",
+        })
+    end
+    local ok, parsedResponse, errReason = LrTasks.pcall(function()
+        return self:doMultiPartPostRequest(apiPath, mimeChunks)
+    end)
+    if sidecar then
+        LrFileUtils.delete(sidecar)
+    end
+    if not ok then
+        error(parsedResponse)
+    end
+    if parsedResponse and parsedResponse.id and TagSync.enabled() then
+        TagSync.syncPhoto(self, photo, parsedResponse.id)
+    end
     if parsedResponse ~= nil then
         log:info("uploadAsset: " .. tostring(pathOrMessage) .. " -> " .. parsedResponse.id)
         return parsedResponse.id
@@ -420,7 +448,7 @@ end
 -- Since Immich removed deviceId there is no longer any way to verify ownership of
 -- an asset resolved by filename/date, so callers must never pass an id obtained
 -- from a heuristic match.
-function ImmichAPI:replaceAsset(immichId, pathOrMessage, visibility)
+function ImmichAPI:replaceAsset(immichId, pathOrMessage, visibility, photo)
     if Util.nilOrEmpty(immichId) then
         ErrorHandler.handleError("Immich asset ID missing. Check logs.", "replaceAsset: immichId empty")
         return nil
@@ -434,7 +462,7 @@ function ImmichAPI:replaceAsset(immichId, pathOrMessage, visibility)
     -- Upload to regular library first so copy/delete work even when the target
     -- visibility is "locked" (Immich blocks copy and delete on locked assets).
     -- Visibility is applied after metadata is transferred.
-    local newImmichId, errReason = self:uploadAsset(pathOrMessage, nil)
+    local newImmichId, errReason = self:uploadAsset(pathOrMessage, nil, photo)
     if newImmichId ~= nil then
         -- Immich may return the existing asset ID (e.g. duplicate detection); skip replace steps
         if newImmichId == immichId then
@@ -456,6 +484,9 @@ function ImmichAPI:replaceAsset(immichId, pathOrMessage, visibility)
         if self:copyAssetMetadata(immichId, newImmichId) then
             if visibility then
                 self:setAssetVisibility(newImmichId, visibility)
+            end
+            if TagSync.enabled() then
+                TagSync.syncPhoto(self, photo, newImmichId)
             end
             if self:deleteAsset(immichId) then
                 log:info("replaceAsset: " .. immichId .. " -> " .. newImmichId)
@@ -602,6 +633,20 @@ function ImmichAPI:copyAssetMetadata(sourceAssetId, targetAssetId)
 
     local parsedResponse = self:doCustomRequest("PUT", apiPath, body)
     if parsedResponse ~= nil then
+        -- Copy preserves album membership but Immich does not retarget covers.
+        local albums = self:doGetRequest("/albums")
+        if not albums then
+            return false
+        end
+        for _, album in ipairs(albums) do
+            if album.albumThumbnailAssetId == sourceAssetId then
+                if
+                    not self:doCustomRequest("PATCH", "/albums/" .. album.id, { albumThumbnailAssetId = targetAssetId })
+                then
+                    return false
+                end
+            end
+        end
         return true
     end
     return false
@@ -1079,7 +1124,7 @@ end
 -- GET that treats 400/404 as "not found" and returns nil without error (e.g. album deleted on server).
 function ImmichAPI:doGetRequestAllow404(apiPath)
     if not ensureConnectivity(self) then
-        return nil
+        return nil, "Immich connection unavailable"
     end
 
     logRequestStart(self, "GET", apiPath)
@@ -1088,11 +1133,15 @@ function ImmichAPI:doGetRequestAllow404(apiPath)
     if not headers then
         log:error("ImmichAPI GET: no response headers (network error): " .. apiPath)
         ErrorHandler.handleError("No response from Immich server. Check URL and network.", "Connection failed")
-        return nil
+        return nil, "No response from Immich"
     end
     if headers.status == SUCCESS_STATUS_GET then
         log:trace("ImmichAPI GET request succeeded")
-        return safeDecodeJson(response, "GET")
+        local decoded = safeDecodeJson(response, "GET")
+        if not decoded then
+            return nil, "Invalid Immich JSON response"
+        end
+        return decoded
     end
     if headers.status == 404 or headers.status == 400 then
         log:trace("ImmichAPI GET: resource not found (" .. tostring(headers.status) .. "): " .. apiPath)

@@ -1,3 +1,4 @@
+local TagSync = require("TagSync")
 --[[
 UploadHelpers.lua - Shared upload logic for Export and Publish
 
@@ -219,7 +220,7 @@ function UploadHelpers.applyVideoMetadata(immich, photo, assetId)
 
     -- Keywords -> tags. Additive only: assign the photo's current export keywords
     -- as tags and never remove any. Tags added directly in Immich are preserved.
-    local tagNames = UploadHelpers.collectExportKeywords(photo)
+    local tagNames = not TagSync.enabled() and UploadHelpers.collectExportKeywords(photo) or {}
     if #tagNames > 0 then
         local tags = immich:upsertTags(tagNames)
         if tags then
