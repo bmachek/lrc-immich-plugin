@@ -93,9 +93,7 @@ local function tagAPI()
     }
     function api:doGetRequest(path)
         if path == "/jobs" then
-            local q =
-                { queueStatus = { isPaused = false }, jobCounts = { failed = 0, active = 0, waiting = 0, delayed = 0 } }
-            return { sidecar = q, metadataExtraction = q }
+            error("The admin-only job endpoint must not be requested")
         end
         local tags = {}
         for _, t in pairs(state) do
@@ -244,10 +242,10 @@ test("failed completion releases its lock and reports the error", function()
     prefs.fullKeywordSync = true
     local failures = {}
     local api = tagAPI()
-    api.doGetRequest = function()
-        return nil
+    api.waitForAssetReady = function()
+        return false
     end
-    assert(not TagSync.finishPublish(api, {}, failures))
+    assert(not TagSync.finishPublish(api, { { assetId = "not-ready", photo = photo } }, failures))
     assert(#failures == 1 and not TagSync.busy)
 end)
 
