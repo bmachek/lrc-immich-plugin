@@ -7,12 +7,37 @@ function PluginInfoDialogSections.startDialog(propertyTable)
         prefs.logging = false
     end
     propertyTable.logging = prefs.logging
+    propertyTable.fullKeywordSync = prefs.fullKeywordSync == true
+    propertyTable.mirrorCatalogTags = prefs.mirrorCatalogTags == true
+    propertyTable.sharePrimaryAcrossServices = prefs.sharePrimaryAcrossServices == true
 end
 
 function PluginInfoDialogSections.sectionsForBottomOfDialog(f, propertyTable)
     local bind = LrView.bind
 
     return {
+        {
+            bind_to_object = propertyTable,
+            title = "Lightroom as source of truth",
+            f:checkbox({
+                title = "Synchronize ALL Lightroom keywords and their hierarchy",
+                value = bind("fullKeywordSync"),
+            }),
+            f:static_text({ title = "Includes export-excluded keywords; replaces tags on tracked assets." }),
+            f:checkbox({
+                title = "Mirror the entire catalog tag list (dedicated Immich account only)",
+                value = bind("mirrorCatalogTags"),
+                enabled = bind("fullKeywordSync"),
+            }),
+            f:static_text({
+                title = "Deletes every Immich tag absent from this catalog, including manually created tags.",
+            }),
+            f:checkbox({
+                title = "Share one primary image across this plugin's publish services",
+                value = bind("sharePrimaryAcrossServices"),
+            }),
+            f:static_text({ title = "The last published rendition replaces the shared image in all its albums." }),
+        },
 
         {
             bind_to_object = propertyTable,
@@ -56,6 +81,9 @@ function PluginInfoDialogSections.sectionsForBottomOfDialog(f, propertyTable)
 end
 
 function PluginInfoDialogSections.endDialog(propertyTable)
+    prefs.fullKeywordSync = propertyTable.fullKeywordSync
+    prefs.mirrorCatalogTags = propertyTable.mirrorCatalogTags
+    prefs.sharePrimaryAcrossServices = propertyTable.sharePrimaryAcrossServices
     prefs.logging = propertyTable.logging
     if propertyTable.logging then
         log:enable("logfile")

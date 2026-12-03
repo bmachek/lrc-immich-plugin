@@ -1,3 +1,6 @@
+local SyncScope = require("SyncScope")
+local PublishIdentity = require("PublishIdentity")
+local TagSync = require("TagSync")
 require("ImmichAPI")
 require("StackManager")
 require("UploadHelpers")
@@ -10,11 +13,13 @@ PublishTask = {}
 --
 -- Lightroom records the remote (Immich) asset ID that was published for a photo per
 -- published collection. Immich asset identity is scoped per publish service:
+-- By default:
 --   * two publish services (e.g. one for full-res originals, one for watermarked web
 --     exports) must keep separate Immich assets for the same photo,
 --   * two collections of the SAME service must keep pointing at one asset, which is
 --     then added to both albums. Since a replace produces a new asset ID, the records
 --     of the sibling collections are re-pointed at it in the same run.
+-- An explicit opt-in can share across services with the same registered server/owner.
 -- The plugin metadata field (immichAssetId) holds a single ID per photo and cannot
 -- express this: publishing a photo through a second service found the first service's
 -- ID and replaced (destroyed) that asset. Publish therefore resolves the replace
@@ -76,7 +81,7 @@ local function immichPublishServices()
     end)
     if not ok then
         log:warn("immichPublishServices: failed to read publish services: " .. tostring(err))
-        return {}
+        error(err)
     end
     return services
 end
@@ -96,8 +101,14 @@ end
 --     this plug-in. Those must never be replaced by this service, see
 --     resolvePublishedAssetId.
 --   index.collectionId -> local ID of the collection being published.
-local function buildPublishedIdIndex(publishedCollection)
-    local index = { own = {}, records = {}, foreign = {}, collectionId = nil }
+local function buildPublishedIdIndex(publishedCollection, immich)
+    local index = {
+        own = {},
+        records = {},
+        foreign = {},
+        collectionId = nil,
+        shareAcrossServices = prefs.sharePrimaryAcrossServices == true,
+    }
     if not publishedCollection then
         return index
     end
@@ -108,6 +119,8 @@ local function buildPublishedIdIndex(publishedCollection)
         if not ownService then
             return
         end
+        index.serviceId = ownService.localIdentifier
+        SyncScope.registerService(immich, ownService)
         local services = immichPublishServices()
         local ownServiceListed = false
         for _, service in ipairs(services) do
@@ -121,6 +134,7 @@ local function buildPublishedIdIndex(publishedCollection)
         end
         for _, service in ipairs(services) do
             local isOwnService = service.localIdentifier == ownService.localIdentifier
+                or (index.shareAcrossServices and SyncScope.matchesService(immich, service))
             local collections = {}
             collectPublishedCollections(service, collections)
             for _, collection in ipairs(collections) do
@@ -160,7 +174,8 @@ local function buildPublishedIdIndex(publishedCollection)
     end)
     if not ok then
         log:warn("buildPublishedIdIndex: failed to read published photos: " .. tostring(err))
-        return { own = {}, records = {}, foreign = {}, collectionId = index.collectionId }
+        index.error = tostring(err)
+        return index
     end
     return index
 end
@@ -180,6 +195,7 @@ local function resolvePublishedAssetId(immich, rendition, photo, publishedIdInde
             table.insert(candidates, id)
         end
     end
+    addCandidate(PublishIdentity.get(immich, publishedIdIndex, photo))
     addCandidate(renditionPublishedPhotoId(rendition))
     if publishedIdIndex and photo then
         for _, id in ipairs(publishedIdIndex.own[photo.localIdentifier] or {}) do
@@ -201,7 +217,8 @@ local function resolvePublishedAssetId(immich, rendition, photo, publishedIdInde
                     .. " is recorded by another publish service, not reusing it"
             )
         else
-            local assetInfo = immich:getAssetInfo(candidate)
+            local assetInfo, err = immich:doGetRequestAllow404("/assets/" .. candidate)
+            assert(not err, "Cannot resolve published image: " .. tostring(err))
             if assetInfo and not assetInfo.isTrashed then
                 log:trace("resolvePublishedAssetId: reusing asset " .. candidate .. " published by this service")
                 return candidate
@@ -243,8 +260,7 @@ local function syncSiblingPublishedIds(immich, publishedIdIndex, photo, assetId)
 
     local catalog = LrApplication.activeCatalog()
     if not catalog then
-        log:warn("syncSiblingPublishedIds: cannot access catalog")
-        return
+        error("syncSiblingPublishedIds: cannot access catalog")
     end
     local assetUrl = immich:getAssetUrl(assetId)
     local updated = 0
@@ -262,9 +278,9 @@ local function syncSiblingPublishedIds(immich, publishedIdIndex, photo, assetId)
         end, { timeout = 5 })
     end)
     if not ok then
-        log:warn("syncSiblingPublishedIds: failed to update sibling collections: " .. tostring(err))
-        return
+        error("syncSiblingPublishedIds: failed to update sibling collections: " .. tostring(err))
     end
+    assert(updated == #stale, "Timed out updating sibling collection IDs")
     log:info("syncSiblingPublishedIds: " .. updated .. " sibling collection record(s) now point at " .. assetId)
 end
 
@@ -272,21 +288,27 @@ end
 -- Upload the tracked primary asset of a publish rendition, replacing the asset this
 -- service published before when that asset is still available.
 local function uploadPublishPrimary(immich, rendition, photo, path, visibility, publishedIdIndex)
-    local existingId = resolvePublishedAssetId(immich, rendition, photo, publishedIdIndex)
-    local id, errReason
-    if existingId == nil then
-        id, errReason = immich:uploadAsset(path, visibility)
-    else
-        id, errReason = immich:replaceAsset(existingId, path, visibility)
+    if publishedIdIndex.error then
+        return nil, publishedIdIndex.error
     end
-    -- Keep the index and the sibling collections current so a photo published into
-    -- several collections of this service resolves to the same asset in every one of them.
-    if id and publishedIdIndex and photo then
-        id = tostring(id)
-        publishedIdIndex.own[photo.localIdentifier] = { id }
-        syncSiblingPublishedIds(immich, publishedIdIndex, photo, id)
-    end
-    return id, errReason
+    return PublishIdentity.withLock(immich, publishedIdIndex, photo, function()
+        local existingId = resolvePublishedAssetId(immich, rendition, photo, publishedIdIndex)
+        local id, errReason
+        if existingId == nil then
+            id, errReason = immich:uploadAsset(path, visibility, photo)
+        else
+            id, errReason = immich:replaceAsset(existingId, path, visibility, photo)
+        end
+        -- Keep the index and the sibling collections current so a photo published into
+        -- several collections of this service resolves to the same asset in every one of them.
+        if id and publishedIdIndex and photo then
+            id = tostring(id)
+            publishedIdIndex.own[photo.localIdentifier] = { id }
+            PublishIdentity.remember(immich, publishedIdIndex, photo, id)
+            syncSiblingPublishedIds(immich, publishedIdIndex, photo, id)
+        end
+        return id, errReason
+    end)
 end
 
 --------------------------------------------------------------------------------
@@ -441,7 +463,7 @@ local function processPublishOnePhotoGroup(
             else
                 -- Stack secondaries have no stored ID and no safe way to resolve a prior
                 -- upload now that deviceAssetId is gone; upload fresh.
-                id, errReason = immich:uploadAsset(item.path, visibility)
+                id, errReason = immich:uploadAsset(item.path, visibility, photo)
             end
             UploadHelpers.safeDeleteTempFile(item.path)
             if not id then
@@ -515,7 +537,7 @@ local function processPublishOnePhotoGroup(
                     local originalPath = StackManager.getOriginalFilePath(photo)
                     if originalPath then
                         -- Untracked orphan secondary: upload fresh (no stored ID to dedup against).
-                        local origId = immich:uploadAsset(originalPath, visibility)
+                        local origId = immich:uploadAsset(originalPath, visibility, photo)
                         if origId then
                             -- Warn once per publish run to keep the post-publish dialog concise.
                             if not stackWarnings._orphanOriginalsWarned then
@@ -748,6 +770,7 @@ local function runPublishExport(
         UploadHelpers.applyLrStacksInImmich(immich, exportedPrimaryByPhoto, stackWarnings)
     end
     UploadHelpers.applyVideoMetadataForAll(immich, exportedPrimaryByPhoto)
+    TagSync.finishPublish(immich, exportedPrimaryByPhoto, failures)
     return failures, stackWarnings, atLeastSomeSuccess, exportedPrimaryByPhoto
 end
 
@@ -803,7 +826,7 @@ function PublishTask.processRenderedPhotos(functionContext, exportContext)
     -- Asset identity is scoped to this publish service (see notes at the top of this
     -- file), so collect the IDs this service already published for its photos, plus the
     -- ones other services of this plug-in own and this service must not replace.
-    local publishedIdIndex = buildPublishedIdIndex(exportContext.publishedCollection)
+    local publishedIdIndex = buildPublishedIdIndex(exportContext.publishedCollection, immich)
     local knownPublishedIds, foreignPublishedIds = 0, 0
     for _ in pairs(publishedIdIndex.own) do
         knownPublishedIds = knownPublishedIds + 1
@@ -1005,9 +1028,9 @@ function PublishTask.deletePhotosFromPublishedCollection(
             end
 
             local deletionSuccess = true
-            if delete == "always" then
+            if delete == "always" and not prefs.sharePrimaryAcrossServices then
                 deletionSuccess = immich:deleteAsset(photoRemoteId)
-            elseif delete == "only_if_not_in_album" then
+            elseif delete == "only_if_not_in_album" or delete == "always" then
                 if not immich:checkIfAssetIsInAnAlbum(photoRemoteId) then
                     deletionSuccess = immich:deleteAsset(photoRemoteId)
                 end

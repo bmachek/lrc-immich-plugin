@@ -25,3 +25,12 @@ jobs:
         uses: lunarmodules/luacheck@v1
         with:
           args: immich-plugin.lrplugin
+
+  regression-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+      - name: Run offline regression tests
+        run: lua5.1 tests/run.lua
