@@ -180,26 +180,6 @@ function M.syncPhoto(api, photo, id)
     saveState(all)
 end
 
-function M.waitMetadata(api)
-    for _ = 1, 120 do
-        local jobs = request(api, "GET", "/jobs")
-        local busy = false
-        for _, name in ipairs({ "metadataExtraction", "sidecar" }) do
-            local q = assert(jobs[name], "Missing Immich queue: " .. name)
-            assert(not q.queueStatus.isPaused, "Immich queue is paused: " .. name)
-            assert(q.jobCounts.failed == 0, "Immich queue has failed jobs: " .. name)
-            if q.jobCounts.active + q.jobCounts.waiting + q.jobCounts.delayed > 0 then
-                busy = true
-            end
-        end
-        if not busy then
-            return
-        end
-        LrTasks.sleep(1)
-    end
-    error("Immich metadata jobs did not finish; retry tag sync after they finish")
-end
-
 function M.mirrorCatalog(api)
     local paths = M.catalogPaths()
     -- Never prune after an empty/failed catalog read.
@@ -215,14 +195,20 @@ function M.mirrorCatalog(api)
         end
         request(api, "PUT", "/tags", { tags = batch })
     end
-    -- Tag removals queue sidecar writes. Let those finish before checking for
-    -- transient empty entries left by concurrent metadata extraction.
-    for attempt = 1, 3 do
+    -- Reconcile through the user-accessible tags endpoint instead of relying
+    -- on Immich's admin-only job queue status endpoint.
+    local stableChecks = 0
+    for _ = 1, 120 do
         local obsolete = {}
+        local actual = {}
         for _, t in ipairs(request(api, "GET", "/tags")) do
+            actual[t.value] = true
             if not wanted[t.value] then
                 obsolete[#obsolete + 1] = t
             end
+        end
+        for p in pairs(wanted) do
+            assert(actual[p], "Missing catalog tag: " .. p)
         end
         table.sort(obsolete, function(a, b)
             return #a.value > #b.value
@@ -230,22 +216,17 @@ function M.mirrorCatalog(api)
         for _, t in ipairs(obsolete) do
             request(api, "DELETE", "/tags/" .. t.id, {})
         end
-        M.waitMetadata(api)
-        local actual, extra = {}, nil
-        for _, t in ipairs(request(api, "GET", "/tags")) do
-            actual[t.value] = true
-            if not wanted[t.value] then
-                extra = t.value
-            end
+        if #obsolete == 0 then
+            stableChecks = stableChecks + 1
+        else
+            stableChecks = 0
         end
-        for p in pairs(wanted) do
-            assert(actual[p], "Missing catalog tag: " .. p)
-        end
-        if not extra then
+        if stableChecks >= 2 then
             return
         end
-        assert(attempt < 3, "Unexpected catalog tag after settled cleanup: " .. extra)
+        LrTasks.sleep(1)
     end
+    error("Immich catalog tags did not settle after cleanup")
 end
 
 -- Remembered asset IDs also cover photos removed from a publish collection.
@@ -327,9 +308,7 @@ function M.finishPublish(api, records, failures)
     end
     M.busy = true
     local ok, err = LrTasks.pcall(function()
-        M.waitMetadata(api)
         M.syncChangedCatalogAssets(api, records)
-        M.waitMetadata(api)
         if prefs.mirrorCatalogTags then
             M.mirrorCatalog(api)
         end
