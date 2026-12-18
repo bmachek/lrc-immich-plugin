@@ -4,8 +4,6 @@ require("ImmichAPI")
 local TITLES = {
     DOWNLOAD_PROGRESS = "Downloading album assets...",
     ERROR_NO_ALBUMS = "Failed to load album assets.",
-    ERROR_DOWNLOAD = "Failed to download asset: ",
-    ERROR_SAVE_FILE = "Failed to save asset to temporary file.",
 }
 
 -- Fetch albums from Immich
@@ -14,12 +12,33 @@ local function getImmichAlbums()
     return immichAPI:getAlbumsWODate()
 end
 
+-- File name that is safe on Windows and macOS and not yet used in this import:
+-- two assets of an album may share an original file name (e.g. IMG_0001.JPG from
+-- two cameras), and the second download must not overwrite the first.
+local function uniqueFileName(usedNames, name, fallback)
+    name = tostring(name or "")
+    name = name:gsub('[%c\\/:%*%?"<>|]', "_")
+    if name == "" or name == "." or name == ".." then
+        name = tostring(fallback)
+    end
+    local candidate = name
+    local extension = LrPathUtils.extension(name)
+    local base = LrPathUtils.removeExtension(name)
+    local n = 1
+    while usedNames[string.lower(candidate)] do
+        n = n + 1
+        candidate = base .. "-" .. n .. ((extension ~= "" and ("." .. extension)) or "")
+    end
+    usedNames[string.lower(candidate)] = true
+    return candidate
+end
+
 local function downloadAlbumAssets(immichAPI, albumId, myPath)
     local albumAssets = immichAPI:getAlbumAssets(albumId)
 
     if not albumAssets or #albumAssets == 0 then
         LrDialogs.message("Error", TITLES.ERROR_NO_ALBUMS, "critical")
-        return
+        return false
     end
 
     local progressScope = LrProgressScope({
@@ -29,60 +48,45 @@ local function downloadAlbumAssets(immichAPI, albumId, myPath)
 
     local completedTasks = 0
     local totalTasks = #albumAssets
-    local taskQueue = {}
+    local downloaded = 0
+    local failures = {}
+    local usedNames = {}
 
-    for i, asset in ipairs(albumAssets) do
-        if progressScope:isCanceled() then
-            break
+    local function downloadOne(assetId, fileName)
+        local ok, reason = immichAPI:downloadAssetToFile(assetId, LrPathUtils.child(myPath, fileName))
+        if ok then
+            downloaded = downloaded + 1
+        else
+            table.insert(failures, fileName .. ": " .. tostring(reason))
         end
+    end
 
-        -- Queue tasks instead of starting them immediately
-        table.insert(taskQueue, function()
-            local assetData = immichAPI:downloadAsset(asset.id)
-            if assetData then
-                local tempFilePath = LrPathUtils.child(myPath, asset.originalFileName)
-                local file = io.open(tempFilePath, "wb")
+    local function downloadTask(asset)
+        if progressScope:isCanceled() then
+            return
+        end
+        downloadOne(asset.id, uniqueFileName(usedNames, asset.originalFileName, asset.id))
 
-                if file then
-                    file:write(assetData)
-                    file:close()
-                else
-                    LrDialogs.message("Error", TITLES.ERROR_SAVE_FILE, "critical")
-                end
+        -- One asset lookup covers both the live photo check and the video's file name.
+        local info = immichAPI:getAssetInfo(asset.id)
+        local videoId = info and info.livePhotoVideoId
+        if not Util.nilOrEmpty(videoId) and not progressScope:isCanceled() then
+            local videoInfo = immichAPI:getAssetInfo(videoId)
+            local videoName = videoInfo and videoInfo.originalFileName
+            downloadOne(videoId, uniqueFileName(usedNames, videoName, videoId))
+        end
+    end
 
-                -- Explicitly free the huge asset string from memory
-                assetData = nil -- luacheck: ignore 311
-            else
-                LrDialogs.message("Error", TITLES.ERROR_DOWNLOAD .. asset.id, "critical")
+    local queue = {}
+    for _, asset in ipairs(albumAssets) do
+        table.insert(queue, function()
+            -- A failing download must never stop the counter, or the batch loop below
+            -- would wait forever.
+            local ok, err = LrTasks.pcall(downloadTask, asset)
+            if not ok then
+                table.insert(failures, tostring(asset.originalFileName or asset.id) .. ": " .. tostring(err))
             end
-
-            if immichAPI:hasLivePhotoVideo(asset.id) then
-                local livePhotoVideoId = immichAPI:getLivePhotoVideoId(asset.id)
-                if livePhotoVideoId then
-                    local livePhotoVideoData = immichAPI:downloadAsset(livePhotoVideoId)
-                    if livePhotoVideoData then
-                        local tempFilePath = LrPathUtils.child(myPath, immichAPI:getOriginalFileName(livePhotoVideoId))
-                        local file = io.open(tempFilePath, "wb")
-
-                        if file then
-                            file:write(livePhotoVideoData)
-                            file:close()
-                        else
-                            LrDialogs.message("Error", TITLES.ERROR_SAVE_FILE, "critical")
-                        end
-
-                        -- Explicitly free the huge video string from memory
-                        livePhotoVideoData = nil -- luacheck: ignore 311
-                    else
-                        LrDialogs.message("Error", TITLES.ERROR_DOWNLOAD .. livePhotoVideoId, "critical")
-                    end
-                end
-            end
-
-            -- Increment the completed task counter in a thread-safe manner
             completedTasks = completedTasks + 1
-
-            -- Update progress in real-time
             progressScope:setPortionComplete(completedTasks, totalTasks)
             progressScope:setCaption(
                 string.format(
@@ -101,24 +105,39 @@ local function downloadAlbumAssets(immichAPI, albumId, myPath)
     if not batchSize or batchSize < 1 then
         batchSize = 2
     end
-    while #taskQueue > 0 do
-        local batch = {}
-        for i = 1, math.min(batchSize, #taskQueue) do
-            table.insert(batch, table.remove(taskQueue, 1))
+    while #queue > 0 do
+        local started = 0
+        while started < batchSize and #queue > 0 do
+            LrTasks.startAsyncTask(table.remove(queue, 1))
+            started = started + 1
         end
-
-        -- Run the batch of tasks in parallel
-        for _, task in ipairs(batch) do
-            LrTasks.startAsyncTask(task)
-        end
-
         -- Wait for the batch to complete
-        while completedTasks < totalTasks - #taskQueue do
+        while completedTasks < totalTasks - #queue do
             LrTasks.sleep(0.1)
         end
     end
 
+    local canceled = progressScope:isCanceled()
     progressScope:done()
+
+    if #failures > 0 then
+        local shown = {}
+        for i = 1, math.min(#failures, 10) do
+            shown[i] = failures[i]
+        end
+        if #failures > 10 then
+            shown[#shown + 1] = string.format("... and %d more (see log)", #failures - 10)
+        end
+        for _, failure in ipairs(failures) do
+            log:error("Import download failed: " .. failure)
+        end
+        LrDialogs.message(
+            string.format("%d of %d downloads failed", #failures, downloaded + #failures),
+            table.concat(shown, "\n"),
+            "warning"
+        )
+    end
+    return downloaded > 0 and not canceled
 end
 
 -- Function to get the album title by albumId
@@ -150,11 +169,10 @@ local function loadAlbumPhotos(albumId, albumTitle)
             LrFileUtils.createDirectory(myPath)
         end
 
-        -- Download album assets
-        downloadAlbumAssets(immichAPI, albumId, myPath)
-
-        -- Import assets into Lightroom
-        catalog:triggerImportUI(myPath)
+        -- Download album assets, then import them into Lightroom
+        if downloadAlbumAssets(immichAPI, albumId, myPath) then
+            catalog:triggerImportUI(myPath)
+        end
     end)
 end
 
@@ -170,6 +188,7 @@ local function showConfigurationDialog()
         propertyTable.apiKey = ""
         propertyTable.importPath = ""
         propertyTable.importBatchSize = prefs.importBatchSize or 2
+        propertyTable.importUseCurl = prefs.importUseCurl ~= false
 
         if prefs.url ~= nil then
             propertyTable.url = prefs.url
@@ -219,12 +238,8 @@ local function showConfigurationDialog()
                     title = "Test connection",
                     action = function(button)
                         LrTasks.startAsyncTask(function()
-                            local immich = ImmichAPI:new(propertyTable.url, propertyTable.apiKey)
-                            if immich:checkConnectivity() then
-                                LrDialogs.message("Connection test successful")
-                            else
-                                LrDialogs.message("Connection test NOT successful")
-                            end
+                            local _, message = ImmichAPI.testConnection(propertyTable.url, propertyTable.apiKey)
+                            LrDialogs.message(message)
                         end)
                     end,
                 }),
@@ -309,6 +324,19 @@ local function showConfigurationDialog()
                     end,
                 }),
             }),
+
+            f:row({
+                f:static_text({
+                    title = "",
+                    width = share("labelWidth"),
+                }),
+                f:checkbox({
+                    title = "Download with the system curl (much faster for large files)",
+                    value = bind("importUseCurl"),
+                    tooltip = "Streams originals straight to disk instead of through Lightroom's HTTP client. "
+                        .. "Falls back to Lightroom's HTTP client automatically if curl is missing or fails.",
+                }),
+            }),
         })
 
         -- Show the dialog
@@ -333,6 +361,7 @@ local function showConfigurationDialog()
                     prefs.apiKey = propertyTable.apiKey
                     prefs.importPath = propertyTable.importPath
                     prefs.importBatchSize = tonumber(propertyTable.importBatchSize) or 2
+                    prefs.importUseCurl = propertyTable.importUseCurl == true
                     log:info("Configuration saved successfully")
                 else
                     log:error("Connection test failed for URL: " .. propertyTable.url)

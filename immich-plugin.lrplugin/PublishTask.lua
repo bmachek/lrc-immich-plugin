@@ -1061,14 +1061,108 @@ function PublishTask.deletePhotosFromPublishedCollection(
     end
 end
 
+--------------------------------------------------------------------------------
+-- Asset IDs recorded by any published collection of this plug-in except the one with
+-- the given local ID. Collections of one service share a single asset per photo, and
+-- with sharePrimaryAcrossServices so do services: such an asset is still in use.
+local function remoteIdsInUseElsewhere(excludedCollectionId)
+    local inUse = {}
+    for _, service in ipairs(immichPublishServices()) do
+        local collections = {}
+        collectPublishedCollections(service, collections)
+        for _, collection in ipairs(collections) do
+            if collection.localIdentifier ~= excludedCollectionId then
+                for _, publishedPhoto in ipairs(collection:getPublishedPhotos()) do
+                    local remoteId = publishedPhoto:getRemoteId()
+                    if remoteId and tostring(remoteId) ~= "" then
+                        inUse[tostring(remoteId)] = true
+                    end
+                end
+            end
+        end
+    end
+    return inUse
+end
+
+--------------------------------------------------------------------------------
+-- Trash the assets of a deleted published collection that nothing else uses.
+-- Returns the number of trashed and kept assets and a list of failures.
+local function trashCollectionAssets(immich, info)
+    local publishedCollection = info.publishedCollection
+    local collectionId = publishedCollection and publishedCollection.localIdentifier
+    local inUse = remoteIdsInUseElsewhere(collectionId)
+
+    -- Folder based collections put their assets into per-folder albums that other
+    -- collections can share; take this collection's assets out of them first.
+    local folderOf = {}
+    local okSummary, summary = LrTasks.pcall(function()
+        return publishedCollection and publishedCollection:getCollectionInfoSummary()
+    end)
+    local settings = okSummary and summary and summary.collectionSettings or {}
+    if settings.albumCreationStrategy == "folder" and publishedCollection then
+        for _, publishedPhoto in ipairs(publishedCollection:getPublishedPhotos()) do
+            local remoteId = publishedPhoto:getRemoteId()
+            if remoteId and tostring(remoteId) ~= "" then
+                folderOf[tostring(remoteId)] = publishedPhoto:getPhoto():getFormattedMetadata("folderName")
+            end
+        end
+    end
+    local folderAlbums = {}
+
+    local photoIds = info.photoIds or {}
+    local progress = LrProgressScope({ title = "Deleting Immich photos of " .. tostring(info.name or "collection") })
+    local kept, toTrash = 0, {}
+    for i, photoId in ipairs(photoIds) do
+        progress:setPortionComplete(i - 1, #photoIds)
+        local assetId = tostring(photoId)
+        if inUse[assetId] then
+            kept = kept + 1
+            log:info("deletePublishedCollection: keeping " .. assetId .. ", another published collection uses it")
+        else
+            local folderName = folderOf[assetId]
+            if folderName then
+                if folderAlbums[folderName] == nil then
+                    local albums = immich:getAlbumsByNameFolderBased(folderName)
+                    folderAlbums[folderName] = (albums and #albums == 1) and albums[1].value or false
+                end
+                if folderAlbums[folderName] then
+                    immich:removeAssetFromAlbum(folderAlbums[folderName], assetId)
+                end
+            end
+            if immich:checkIfAssetIsInAnAlbum(assetId) then
+                kept = kept + 1
+                log:info("deletePublishedCollection: keeping " .. assetId .. ", it is still in another Immich album")
+            else
+                table.insert(toTrash, assetId)
+            end
+        end
+    end
+    progress:done()
+
+    local trashed, failures = 0, {}
+    for first = 1, #toTrash, 200 do
+        local batch = {}
+        for i = first, math.min(first + 199, #toTrash) do
+            batch[#batch + 1] = toTrash[i]
+        end
+        if immich:deleteAssets(batch) then
+            trashed = trashed + #batch
+        else
+            for _, assetId in ipairs(batch) do
+                table.insert(failures, assetId)
+            end
+        end
+    end
+    return trashed, kept, failures
+end
+
+-- Lightroom calls this only when the user chose to delete the photos from the service
+-- in its confirmation dialog; when they choose to leave them, it is not called at all.
+-- Errors are raised so Lightroom can offer to revert the local deletion.
 function PublishTask.deletePublishedCollection(publishSettings, info)
     local immich = ImmichAPI:new(publishSettings.url, publishSettings.apiKey)
     if not immich:checkConnectivity() then
-        ErrorHandler.handleError(
-            "Immich connection not working. Check URL and API key in plugin settings.",
-            "Immich connection not working, probably due to wrong url and/or apiKey. Export stopped."
-        )
-        return nil
+        error("Immich connection not working. Check URL and API key in the publish service settings.")
     end
 
     -- remoteId is nil, if the collection isn't yet published.
@@ -1077,15 +1171,29 @@ function PublishTask.deletePublishedCollection(publishSettings, info)
             log:trace(
                 "deletePublishedCollection: album does not exist on server, skip delete: " .. tostring(info.remoteId)
             )
-        else
-            local ok = immich:deleteAlbum(info.remoteId)
-            if not ok then
-                ErrorHandler.handleError(
-                    "Could not delete album on Immich. Check logs.",
-                    "deletePublishedCollection: failed to delete album " .. tostring(info.remoteId)
-                )
-            end
+        elseif not immich:deleteAlbum(info.remoteId) then
+            error("Could not delete the album on Immich. Check logs.")
         end
+    end
+
+    -- Delete the album first: an asset only this album held is then in no album at all.
+    local trashed, kept, failures = trashCollectionAssets(immich, info)
+    log:info(
+        string.format("deletePublishedCollection: %d asset(s) trashed, %d kept, %d failed", trashed, kept, #failures)
+    )
+    if #failures > 0 then
+        error(string.format("Could not move %d photo(s) to the Immich trash. Check logs.", #failures))
+    end
+    if kept > 0 then
+        LrDialogs.message(
+            "Some photos were kept in Immich",
+            string.format(
+                "%d photo(s) of this collection are still used by another published collection "
+                    .. "or Immich album and were not moved to the trash.",
+                kept
+            ),
+            "info"
+        )
     end
 end
 
