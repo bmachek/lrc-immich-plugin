@@ -32,7 +32,17 @@ local function safeDecodeJson(response, context)
     return decoded
 end
 
+local function connectionKey(api)
+    return tostring(api.url or "") .. "\n" .. tostring(api.apiKey or "")
+end
+
+-- One successful GET /users/me per URL and API key is enough: every request reports
+-- its own transport and authorization failures. Checking before every call doubled
+-- the number of round trips of each export, publish and import.
 local function ensureConnectivity(api)
+    if api.connectedKey ~= nil and api.connectedKey == connectionKey(api) then
+        return true
+    end
     if not api:checkConnectivity() then
         ErrorHandler.handleError("Immich connection not setup. Go to module manager.", "Immich connection not setup.")
         return false
@@ -62,16 +72,43 @@ local function handleRequestFailure(method, apiPath, status, headers, response)
     local parsedErrorString = "HTTP " .. tostring(status or "Error")
     if response ~= nil then
         log:error("Response body: " .. tostring(response))
-        local decoded = safeDecodeJson(response, "handleRequestFailure")
-        if type(decoded) == "table" and decoded.message then
-            if type(decoded.message) == "table" then
-                parsedErrorString = parsedErrorString .. " - " .. table.concat(decoded.message, ", ")
-            else
-                parsedErrorString = parsedErrorString .. " - " .. tostring(decoded.message)
-            end
+        local detail = ImmichAPI.describeErrorBody(safeDecodeJson(response, "handleRequestFailure"))
+        if detail then
+            parsedErrorString = parsedErrorString .. " - " .. detail
         end
     end
     return parsedErrorString
+end
+
+-- Human readable summary of an Immich error body. Immich 4 documents validation
+-- failures as { message, errors = { { path = {...}, message }, ... } }; older servers
+-- send message as a string or as an array of strings.
+function ImmichAPI.describeErrorBody(decoded)
+    if type(decoded) ~= "table" then
+        return nil
+    end
+    local parts = {}
+    if type(decoded.errors) == "table" then
+        for _, issue in ipairs(decoded.errors) do
+            if type(issue) == "table" and issue.message then
+                local path = type(issue.path) == "table" and table.concat(issue.path, ".") or ""
+                parts[#parts + 1] = (path ~= "" and (path .. ": ") or "") .. tostring(issue.message)
+            end
+        end
+    end
+    if #parts == 0 then
+        if type(decoded.message) == "table" then
+            for _, message in ipairs(decoded.message) do
+                parts[#parts + 1] = tostring(message)
+            end
+        elseif decoded.message ~= nil then
+            parts[#parts + 1] = tostring(decoded.message)
+        end
+    end
+    if #parts == 0 then
+        return nil
+    end
+    return table.concat(parts, ", ")
 end
 
 -- ---------------------------------------------------------------------------
@@ -89,18 +126,71 @@ end
 function ImmichAPI:reconfigure(url, apiKey)
     self.apiKey = (apiKey ~= nil and type(apiKey) == "string") and apiKey or self.apiKey or ""
     self.url = (url ~= nil and type(url) == "string") and url or self.url or ""
+    self.serverVersion = nil
     log:trace("Immich reconfigured with URL: " .. self.url)
     log:trace("Immich reconfigured with API key: " .. Util.cutApiKey(self.apiKey))
 end
 
 function ImmichAPI:setUrl(url)
     self.url = url
+    self.serverVersion = nil
     log:trace("Immich new URL set: " .. self.url)
 end
 
 function ImmichAPI:setApiKey(apiKey)
     self.apiKey = apiKey
     log:trace("Immich new API key set: " .. Util.cutApiKey(self.apiKey))
+end
+
+-- ---------------------------------------------------------------------------
+-- Server version
+-- ---------------------------------------------------------------------------
+
+-- Immich server version as { major, minor, patch }, or nil when it cannot be read.
+-- GET /server/version is public and stable since v1; the result is cached per URL.
+function ImmichAPI:getServerVersion()
+    if self.serverVersion == nil then
+        self.serverVersion = false
+        if not Util.nilOrEmpty(self.url) then
+            local response, headers = LrHttp.get(
+                self.url .. self.apiBasePath .. "/server/version",
+                self:createHeaders(),
+                HTTP_TIMEOUT_DEFAULT
+            )
+            local decoded = headers and headers.status == 200 and safeDecodeJson(response, "getServerVersion")
+            if type(decoded) == "table" and tonumber(decoded.major) then
+                self.serverVersion = {
+                    major = tonumber(decoded.major),
+                    minor = tonumber(decoded.minor) or 0,
+                    patch = tonumber(decoded.patch) or 0,
+                }
+                log:info("Immich server version: " .. ImmichAPI.formatVersion(self.serverVersion))
+            else
+                log:warn("getServerVersion: could not read the Immich server version")
+            end
+        end
+    end
+    return self.serverVersion or nil
+end
+
+function ImmichAPI.formatVersion(version)
+    if type(version) ~= "table" then
+        return "unknown"
+    end
+    return string.format("v%d.%d.%d", version.major or 0, version.minor or 0, version.patch or 0)
+end
+
+-- True when the server is at least major.minor. An unknown version counts as older,
+-- so callers keep using the request forms every supported server accepts.
+function ImmichAPI:serverAtLeast(major, minor)
+    local version = self:getServerVersion()
+    if not version then
+        return false
+    end
+    if version.major ~= major then
+        return version.major > major
+    end
+    return version.minor >= (minor or 0)
 end
 
 -- ---------------------------------------------------------------------------
@@ -139,58 +229,39 @@ function ImmichAPI:downloadAsset(assetId)
     end
 end
 
-function ImmichAPI:hasLivePhotoVideo(assetId)
-    if Util.nilOrEmpty(assetId) then
-        ErrorHandler.handleError("No asset ID provided. Check logs.", "hasLivePhotoVideo: assetId empty")
-        return nil
+-- Download the original file of an asset to outputPath. Uses the system curl, which
+-- streams to disk, unless disabled in the import configuration (prefs.importUseCurl);
+-- falls back to LrHttp when curl is missing or fails. Returns true, or false and a reason.
+function ImmichAPI:downloadAssetToFile(assetId, outputPath)
+    if Util.nilOrEmpty(assetId) or Util.nilOrEmpty(outputPath) then
+        return false, "asset ID or target path missing"
+    end
+    if prefs.importUseCurl ~= false then
+        local CurlDownload = require("CurlDownload")
+        local url = string.format("%s%s/assets/%s/original", self.url, self.apiBasePath, assetId)
+        local ok, reason = CurlDownload.download(url, tostring(self.apiKey or ""), outputPath)
+        if ok then
+            log:trace("downloadAssetToFile: " .. assetId .. " -> " .. outputPath .. " (curl)")
+            return true
+        end
+        log:warn("downloadAssetToFile: curl download of " .. assetId .. " failed, using LrHttp: " .. tostring(reason))
     end
 
-    local path = "/assets/" .. assetId
-    local parsedResponse = self:doGetRequest(path)
-
-    if parsedResponse ~= nil and parsedResponse.livePhotoVideoId then
-        log:trace("Asset has live photo video ID: " .. parsedResponse.livePhotoVideoId)
-        return true
-    else
-        log:trace("Asset does not have a live photo video ID.")
-        return false
+    local data = self:downloadAsset(assetId)
+    if not data then
+        return false, "download failed"
     end
-end
-
-function ImmichAPI:getLivePhotoVideoId(assetId)
-    if Util.nilOrEmpty(assetId) then
-        ErrorHandler.handleError("No asset ID provided. Check logs.", "getLivePhotoVideoId: assetId empty")
-        return nil
+    local file, openErr = io.open(outputPath, "wb")
+    if not file then
+        return false, "cannot write " .. outputPath .. ": " .. tostring(openErr)
     end
-
-    local path = "/assets/" .. assetId
-    local parsedResponse = self:doGetRequest(path)
-
-    if parsedResponse ~= nil and parsedResponse.livePhotoVideoId then
-        log:trace("Live photo video ID: " .. parsedResponse.livePhotoVideoId)
-        return parsedResponse.livePhotoVideoId
-    else
-        log:trace("No live photo video ID found.")
-        return nil
+    local written, writeErr = file:write(data)
+    file:close()
+    if not written then
+        LrFileUtils.delete(outputPath)
+        return false, "cannot write " .. outputPath .. ": " .. tostring(writeErr)
     end
-end
-
-function ImmichAPI:getOriginalFileName(assetId)
-    if Util.nilOrEmpty(assetId) then
-        ErrorHandler.handleError("No asset ID provided. Check logs.", "getOriginalFileName: assetId empty")
-        return nil
-    end
-
-    local path = "/assets/" .. assetId
-    local parsedResponse = self:doGetRequest(path)
-
-    if parsedResponse ~= nil and parsedResponse.originalFileName then
-        log:trace("Original file name: " .. parsedResponse.originalFileName)
-        return parsedResponse.originalFileName
-    else
-        log:trace("No original file name found.")
-        return nil
-    end
+    return true
 end
 
 function ImmichAPI:getAlbumAssets(albumId)
@@ -199,14 +270,38 @@ function ImmichAPI:getAlbumAssets(albumId)
         return nil
     end
 
+    -- Immich 3.2 added a structured filter with cursor paging and deprecated the flat
+    -- search fields (albumIds, page); they are slated for removal. Older servers only
+    -- understand the flat form, and if the structured form is rejected, retry flat.
+    local assets = self:searchAlbumAssets(albumId, self:serverAtLeast(3, 2))
+    if assets == nil and self:serverAtLeast(3, 2) then
+        log:warn("getAlbumAssets: structured search failed, retrying with the legacy search form")
+        assets = self:searchAlbumAssets(albumId, false)
+    end
+    if assets == nil then
+        return nil
+    end
+    log:trace("getAlbumAssets: Retrieved " .. #assets .. " assets for album ID: " .. albumId)
+    return assets
+end
+
+-- All assets of an album via POST /search/metadata, as { id, originalFileName }.
+-- structured: use the filter/cursor request form (Immich >= 3.2) instead of the
+-- legacy albumIds/page form. Returns nil when a page cannot be read.
+function ImmichAPI:searchAlbumAssets(albumId, structured)
     local assets = {}
-    local page = 1
+    local page, cursor = 1, nil
     repeat
-        local postBody = { albumIds = { albumId }, page = page, size = 250 }
+        local postBody
+        if structured then
+            postBody = { filter = { albumIds = { any = { albumId } } }, size = 250, cursor = cursor }
+        else
+            postBody = { albumIds = { albumId }, page = page, size = 250 }
+        end
         local response = self:doPostRequest("/search/metadata", postBody)
 
-        if not response or type(response) ~= "table" or not response.assets then
-            log:error("getAlbumAssets: search/metadata failed for album ID: " .. albumId .. " (page " .. page .. ")")
+        if not response or type(response) ~= "table" or type(response.assets) ~= "table" then
+            log:error("searchAlbumAssets: search/metadata failed for album ID: " .. albumId .. " (page " .. page .. ")")
             return nil
         end
 
@@ -217,11 +312,21 @@ function ImmichAPI:getAlbumAssets(albumId)
             })
         end
 
-        -- nextPage is a string page number (or nil/JSON null when there are no more pages).
-        page = tonumber(response.assets.nextPage)
-    until not page
+        local more
+        if structured then
+            local nextCursor = response.assets.nextCursor
+            -- A repeated cursor would loop forever; treat it as the end.
+            more = type(nextCursor) == "string" and nextCursor ~= "" and nextCursor ~= cursor
+            cursor = nextCursor
+            page = page + 1
+        else
+            -- nextPage is a string page number (or nil/JSON null when there are no more pages).
+            local nextPage = tonumber(response.assets.nextPage)
+            more = nextPage ~= nil and nextPage > page
+            page = nextPage or page
+        end
+    until not more
 
-    log:trace("getAlbumAssets: Retrieved " .. #assets .. " assets for album ID: " .. albumId)
     return assets
 end
 
@@ -272,6 +377,7 @@ function ImmichAPI:checkConnectivity()
         log:error("checkConnectivity: URL or API key is empty. Configure in plugin settings.")
         return false
     end
+    self.connectedKey = nil
 
     local response, headers = LrHttp.get(self.url .. self.apiBasePath .. "/users/me", self:createHeaders())
 
@@ -285,6 +391,7 @@ function ImmichAPI:checkConnectivity()
             return false, "Invalid Immich account response"
         end
         self.userId = user.id
+        self.connectedKey = connectionKey(self)
         return true
     else
         log:error("checkConnectivity: test failed.")
@@ -354,6 +461,10 @@ function ImmichAPI.testConnection(url, apiKey, existingApi)
     end
     local ok, errReason = api:checkConnectivity()
     if ok then
+        local version = api:getServerVersion()
+        if version then
+            return true, "Connection test successful (Immich " .. ImmichAPI.formatVersion(version) .. ")", api
+        end
         return true, "Connection test successful", api
     end
     return false, "Connection test failed: " .. tostring(errReason or "Check URL, API key, and network."), api
@@ -508,13 +619,27 @@ function ImmichAPI:replaceAsset(immichId, pathOrMessage, visibility, photo)
     return nil, errReason
 end
 
+-- Update asset fields via /assets (bulk) or /assets/{id}. Immich 3 added PATCH for
+-- these endpoints, Immich 4 made it the default and Immich 5 drops PUT. Servers before
+-- 3.0 only accept PUT. When the chosen method is not routed, retry with the other one.
+function ImmichAPI:updateAssetRequest(apiPath, body)
+    local method = self:serverAtLeast(3, 0) and "PATCH" or "PUT"
+    local parsedResponse, errReason, status = self:doCustomRequest(method, apiPath, body)
+    if parsedResponse == nil and (status == 404 or status == 405) then
+        local other = method == "PATCH" and "PUT" or "PATCH"
+        log:warn("updateAssetRequest: " .. method .. " " .. apiPath .. " not available, retrying with " .. other)
+        parsedResponse, errReason, status = self:doCustomRequest(other, apiPath, body)
+    end
+    return parsedResponse, errReason, status
+end
+
 function ImmichAPI:setAssetVisibility(assetId, visibility)
     if Util.nilOrEmpty(assetId) then
         log:warn("setAssetVisibility: assetId empty")
         return false
     end
     local body = { ids = { assetId }, visibility = visibility }
-    local parsedResponse = self:doCustomRequest("PUT", "/assets", body)
+    local parsedResponse = self:updateAssetRequest("/assets", body)
     if parsedResponse == nil then
         log:error("setAssetVisibility: failed to set visibility " .. tostring(visibility) .. " on " .. assetId)
         return false
@@ -533,7 +658,7 @@ function ImmichAPI:setAssetDate(assetId, isoDate)
         return false
     end
     local body = { dateTimeOriginal = isoDate }
-    local parsedResponse = self:doCustomRequest("PUT", "/assets/" .. assetId, body)
+    local parsedResponse = self:updateAssetRequest("/assets/" .. assetId, body)
     if parsedResponse == nil then
         log:error("setAssetDate: failed to set date " .. tostring(isoDate) .. " on " .. assetId)
         return false
@@ -633,8 +758,9 @@ function ImmichAPI:copyAssetMetadata(sourceAssetId, targetAssetId)
 
     local parsedResponse = self:doCustomRequest("PUT", apiPath, body)
     if parsedResponse ~= nil then
-        -- Copy preserves album membership but Immich does not retarget covers.
-        local albums = self:doGetRequest("/albums")
+        -- Copy preserves album membership but Immich does not retarget covers. Only albums
+        -- containing the source can use it as their cover.
+        local albums = self:doGetRequest("/albums?assetId=" .. sourceAssetId)
         if not albums then
             return false
         end
@@ -667,6 +793,14 @@ function ImmichAPI:deleteAsset(immichId)
         return true
     end
     return false
+end
+
+-- Move several assets to the Immich trash with one request. Returns true on success.
+function ImmichAPI:deleteAssets(assetIds)
+    if type(assetIds) ~= "table" or #assetIds == 0 then
+        return true
+    end
+    return self:doCustomRequest("DELETE", "/assets", { ids = assetIds }) ~= nil
 end
 
 function ImmichAPI:removeAssetFromAlbum(albumId, assetId)
@@ -967,24 +1101,21 @@ function ImmichAPI:checkIfAssetExistsEnhanced(photo)
     return nil
 end
 
+-- True when the asset is in at least one album. Any failure also returns true, so
+-- callers that delete unused assets keep the asset when in doubt.
+-- GET /albums?assetId= works on every supported server; the previous search form
+-- (id + isNotInAlbum) uses flat search fields Immich deprecated in 3.2.
 function ImmichAPI:checkIfAssetIsInAnAlbum(immichId)
     if Util.nilOrEmpty(immichId) then
         log:warn("checkIfAssetIsInAnAlbum: immichId empty")
         return false
     end
-    local postBody = { id = immichId, isNotInAlbum = true }
-    local response = self:doPostRequest("/search/metadata", postBody)
-
-    if response and type(response) == "table" and response.assets then
-        local count = response.assets.count or 0
-        local items = response.assets.items or {}
-        if count == 1 and items[1] and not items[1].isTrashed then
-            log:trace("checkIfAssetIsInAnAlbum: " .. tostring(immichId) .. " is NOT included in any album")
-            return false
-        end
+    local albums = self:doGetRequest("/albums?assetId=" .. tostring(immichId))
+    if type(albums) == "table" and #albums == 0 and next(albums) == nil then
+        log:trace("checkIfAssetIsInAnAlbum: " .. tostring(immichId) .. " is NOT included in any album")
+        return false
     end
-
-    log:trace("checkIfAssetIsInAnAlbum: " .. tostring(immichId) .. " is included in at least one album")
+    log:trace("checkIfAssetIsInAnAlbum: " .. tostring(immichId) .. " is included in at least one album (or unknown)")
     return true
 end
 
@@ -1023,17 +1154,18 @@ function ImmichAPI:getAlbumAssetIds(albumId)
         return {}
     end
     log:trace("ImmichAPI: getAlbumAssetIds for: " .. tostring(albumId))
-    local albumInfo = self:doGetRequest("/albums/" .. albumId)
+    -- Album responses stopped embedding the assets in Immich 3, so list them via search.
+    -- nil means unknown: callers then add every asset (adding a member again is a no-op).
+    local assets = self:getAlbumAssets(albumId)
+    if assets == nil then
+        return nil
+    end
     local assetIds = {}
-
-    if albumInfo and albumInfo.assets then
-        for i = 1, #albumInfo.assets do
-            if albumInfo.assets[i] and albumInfo.assets[i].id then
-                table.insert(assetIds, albumInfo.assets[i].id)
-            end
+    for _, asset in ipairs(assets) do
+        if asset.id then
+            table.insert(assetIds, asset.id)
         end
     end
-
     return assetIds
 end
 
@@ -1097,7 +1229,7 @@ function ImmichAPI:doCustomRequest(method, apiPath, postBody)
         return safeDecodeJson(response, method) or {}
     end
     local errReason = handleRequestFailure(method, apiPath, headers.status, headers, response)
-    return nil, errReason
+    return nil, errReason, headers.status
 end
 
 function ImmichAPI:doGetRequest(apiPath)

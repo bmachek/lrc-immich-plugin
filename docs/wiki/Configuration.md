@@ -40,8 +40,13 @@ Enable the following scopes:
 | `albumAsset.create` | Adding photos to albums |
 | `albumAsset.delete` | Removing photos from albums |
 | `stack.create` | Original file stacking |
+| `tag.create`, `tag.asset` | Video keywords; full keyword sync |
+| `tag.read`, `tag.delete` | Full keyword sync, catalog tag mirror |
+| `job.create` | Refreshing video thumbnails after keyword/date updates |
 | `user.read` | Connection test |
 | `activity.read` | General API access |
+
+None of these require an admin account; tag synchronization also works with regular users.
 
 Using a dedicated key (rather than your main account key) limits blast radius if the key is ever exposed.
 
@@ -111,6 +116,7 @@ These settings appear in the **Import from Immich** configuration dialog, and ar
 |---------|-------------|
 | **Import Path** | Local folder where downloaded assets are written. Defaults to `Pictures/Immich Import`. Use **Browse…** to choose a different location. |
 | **Import Batch Size** | Number of assets downloaded in parallel. Default is `2`. Increase for faster imports on a fast network; decrease if you see timeouts or high memory usage. Must be a positive integer. |
+| **Download with the system curl** | On by default. Streams originals straight to disk with the `curl` built into Windows 10+ and macOS, which is much faster for large RAW files and videos. Falls back to Lightroom's HTTP client automatically if curl is missing or fails. |
 
 ---
 

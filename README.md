@@ -25,6 +25,10 @@ Currently, I am looking for co-maintainers, since I've got too many projects at 
 - **Import from Immich**
   - Download assets from Immich albums into a local folder.
   - Import those files into your Lightroom catalog for editing and management.
+  - Originals are streamed straight to disk with the system `curl` (built into Windows 10+
+    and macOS), which is much faster for large RAW files and videos than Lightroom's HTTP
+    client. The plugin falls back to Lightroom's client automatically; the option can be
+    turned off in *Immich import configuration*.
 
 - **Safe upload handling**
   - Uses temporary files and cleans them up after uploads.
@@ -52,10 +56,11 @@ In **Plug-in Manager → Lightroom as source of truth**, these options are off b
   Original/secondary stack uploads and different Lightroom virtual copies remain distinct.
 
 Synchronization runs during export/publish, not continuously. Asset and keyword caches are
-scoped to the catalog, server and authenticated owner. Metadata and sidecar queues remain
-running; incomplete API operations are reported as publication failures. Full keyword sync
-requires access to tag APIs and the metadata/sidecar job status APIs (`GET /jobs`). Keywords
-containing `/` are rejected because Immich uses that character as the hierarchy separator.
+scoped to the catalog, server and authenticated owner. Incomplete API operations are reported
+as publication failures. Full keyword sync works with regular (non-admin) accounts; the API key
+needs the `asset.read` and `tag.*` permissions (`tag.create`, `tag.read`, `tag.delete`,
+`tag.asset`). Keywords containing `/` are rejected because Immich uses that character as the
+hierarchy separator.
 
 This does not heuristically merge existing duplicates or modify originals on disk. Before
 turning on account-wide tag mirroring, make a backup and confirm that the catalog is the

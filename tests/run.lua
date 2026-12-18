@@ -92,11 +92,8 @@ local function tagAPI()
         end,
     }
     function api:doGetRequest(path)
-        if path == "/jobs" then
-            local q =
-                { queueStatus = { isPaused = false }, jobCounts = { failed = 0, active = 0, waiting = 0, delayed = 0 } }
-            return { sidecar = q, metadataExtraction = q }
-        end
+        -- Admin-only and deprecated; tag sync must work with a non-admin API key (#160).
+        assert(path ~= "/jobs", "Tag sync must not use the admin-only job queue status")
         local tags = {}
         for _, t in pairs(state) do
             tags[#tags + 1] = t
@@ -239,9 +236,39 @@ test("mirror includes empty parents and removes obsolete global paths", function
     end
     assert(not pcall(TagSync.mirrorCatalog, api), "An empty catalog must not delete all tags")
 end)
+test("catalog mirror completes with a non-admin key and settles re-created tags", function()
+    catalog = baseCatalog()
+    prefs.fullKeywordSync = true
+    prefs.mirrorCatalogTags = true
+    local api, state = tagAPI()
+    -- Concurrent ingest elsewhere re-creates an obsolete tag once after its deletion.
+    local recreated = false
+    local get = api.doGetRequest
+    api.doGetRequest = function(self, path)
+        if path == "/tags" and not state.old and not recreated then
+            recreated = true
+            state.old = { id = "old", value = "flat" }
+        end
+        return get(self, path)
+    end
+    assert(TagSync.finishPublish(api, {}, {}))
+    assert(recreated and not state.old and state.keep)
+end)
+test("catalog mirror reports tags that never settle", function()
+    catalog = baseCatalog()
+    local api, state = tagAPI()
+    local get = api.doGetRequest
+    api.doGetRequest = function(self, path)
+        state.old = { id = "old", value = "flat" }
+        return get(self, path)
+    end
+    local ok, err = pcall(TagSync.mirrorCatalog, api)
+    assert(not ok and tostring(err):find("kept changing"))
+end)
 test("failed completion releases its lock and reports the error", function()
     catalog = baseCatalog()
     prefs.fullKeywordSync = true
+    prefs.mirrorCatalogTags = true
     local failures = {}
     local api = tagAPI()
     api.doGetRequest = function()
@@ -533,5 +560,318 @@ test("replacement metadata transfer retargets album covers", function()
         end,
     }, ImmichAPI)
     assert(api:copyAssetMetadata("old", "new") and patched)
+end)
+
+-- A minimal Immich server behind LrHttp. routes[method .. " " .. path] returns
+-- (decoded body, status); unknown routes answer 404.
+local function fakeServer(version, routes)
+    JSON = require("JSON")
+    ErrorHandler = { handleError = function() end }
+    local server = { calls = {} }
+    local function answer(method, url, body)
+        local path = url:gsub("^https://server/api", "")
+        server.calls[#server.calls + 1] = method .. " " .. path
+        if path == "/server/version" then
+            if not version then
+                return "", { status = 500 }
+            end
+            return JSON:encode(version), { status = 200 }
+        end
+        if path == "/users/me" then
+            return '{"id":"owner"}', { status = 200 }
+        end
+        local handler = routes[method .. " " .. path]
+        if not handler then
+            return '{"message":"Not found"}', { status = 404 }
+        end
+        local decodedBody = body and body ~= "" and JSON:decode(body) or nil
+        local result, status = handler(decodedBody)
+        return JSON:encode(result), { status = status or 200 }
+    end
+    LrHttp = {
+        get = function(url)
+            return answer("GET", url)
+        end,
+        post = function(url, body, _, method)
+            return answer(method or "POST", url, body)
+        end,
+    }
+    function server.count(prefix)
+        local n = 0
+        for _, call in ipairs(server.calls) do
+            if call:sub(1, #prefix) == prefix then
+                n = n + 1
+            end
+        end
+        return n
+    end
+    return ImmichAPI:new("https://server", "key"), server
+end
+
+test("Immich 4 validation errors and legacy error messages are both readable", function()
+    local v4 = { message = "Bad Request", errors = { { path = { "filter", "albumIds" }, message = "Invalid uuid" } } }
+    assert(ImmichAPI.describeErrorBody(v4) == "filter.albumIds: Invalid uuid")
+    assert(ImmichAPI.describeErrorBody({ message = { "a", "b" } }) == "a, b")
+    assert(ImmichAPI.describeErrorBody({ message = "Not found" }) == "Not found")
+    assert(ImmichAPI.describeErrorBody("oops") == nil)
+end)
+test("server version gates request forms and unknown versions use legacy forms", function()
+    local api = fakeServer({ major = 4, minor = 0, patch = 0 }, {})
+    assert(api:serverAtLeast(3, 2) and api:serverAtLeast(4, 0) and not api:serverAtLeast(4, 1))
+    assert(ImmichAPI.formatVersion(api:getServerVersion()) == "v4.0.0")
+    api = fakeServer(nil, {})
+    assert(not api:serverAtLeast(3, 0) and api:getServerVersion() == nil)
+end)
+test("asset updates use PATCH on Immich 3+ and PUT on older servers", function()
+    local seen
+    local routes = {
+        ["PATCH /assets"] = function(body)
+            seen = "PATCH " .. body.visibility
+            return {}
+        end,
+        ["PUT /assets/a1"] = function(body)
+            seen = "PUT " .. body.dateTimeOriginal
+            return {}
+        end,
+    }
+    local api = fakeServer({ major = 4, minor = 0, patch = 0 }, routes)
+    assert(api:setAssetVisibility("a1", "locked") and seen == "PATCH locked")
+    api = fakeServer({ major = 2, minor = 5, patch = 0 }, routes)
+    assert(api:setAssetDate("a1", "2026-01-01T00:00:00Z") and seen == "PUT 2026-01-01T00:00:00Z")
+    -- A server that does not route the chosen method gets the other one.
+    api = fakeServer({ major = 2, minor = 5, patch = 0 }, routes)
+    assert(api:setAssetVisibility("a1", "archive") and seen == "PATCH archive")
+end)
+test("album assets page with cursors on Immich 3.2+ and with page numbers before", function()
+    local routes = {
+        ["POST /search/metadata"] = function(body)
+            if body.filter then
+                assert(body.filter.albumIds.any[1] == "album" and not body.page and not body.albumIds)
+                if not body.cursor then
+                    return { assets = { items = { { id = "1", originalFileName = "a.jpg" } }, nextCursor = "c2" } }
+                end
+                assert(body.cursor == "c2")
+                return { assets = { items = { { id = "2", originalFileName = "b.jpg" } } } }
+            end
+            assert(body.albumIds[1] == "album" and body.page)
+            if body.page == 1 then
+                return { assets = { items = { { id = "1" } }, nextPage = "2" } }
+            end
+            return { assets = { items = { { id = "2" } } } }
+        end,
+    }
+    local api, server = fakeServer({ major = 4, minor = 0, patch = 0 }, routes)
+    local assets = api:getAlbumAssets("album")
+    assert(#assets == 2 and assets[2].originalFileName == "b.jpg" and server.count("POST /search") == 2)
+    local ids = api:getAlbumAssetIds("album")
+    assert(#ids == 2 and ids[1] == "1")
+    api = fakeServer({ major = 3, minor = 1, patch = 0 }, routes)
+    assert(#api:getAlbumAssets("album") == 2)
+end)
+test("album assets fall back to the legacy search form when the structured one is rejected", function()
+    local routes = {
+        ["POST /search/metadata"] = function(body)
+            if body.filter then
+                return { message = "Bad Request" }, 400
+            end
+            return { assets = { items = { { id = "1" } } } }
+        end,
+    }
+    local api = fakeServer({ major = 3, minor = 2, patch = 0 }, routes)
+    assert(#api:getAlbumAssets("album") == 1)
+end)
+test("album membership check keeps assets when in doubt", function()
+    local albums = {}
+    local api = fakeServer({ major = 4, minor = 0, patch = 0 }, {
+        ["GET /albums?assetId=free"] = function()
+            return albums
+        end,
+        ["GET /albums?assetId=member"] = function()
+            return { { id = "x" } }
+        end,
+    })
+    assert(api:checkIfAssetIsInAnAlbum("free") == false)
+    assert(api:checkIfAssetIsInAnAlbum("member") == true)
+    assert(api:checkIfAssetIsInAnAlbum("unknown") == true, "a failed lookup must not allow deletion")
+end)
+test("connectivity is verified once per URL and API key, not before every request", function()
+    local api, server = fakeServer({ major = 4, minor = 0, patch = 0 }, {
+        ["GET /assets/a"] = function()
+            return { id = "a" }
+        end,
+    })
+    api:doGetRequest("/assets/a")
+    api:doGetRequest("/assets/a")
+    assert(server.count("GET /users/me") == 1)
+    api:setApiKey("other")
+    api:doGetRequest("/assets/a")
+    assert(server.count("GET /users/me") == 2)
+end)
+test("curl downloads keep the API key off the command line and quote paths", function()
+    local Curl = require("CurlDownload")
+    local cfg = Curl.configText("https://server/api/assets/1/original", 'k"ey', 'C:\\Users\\Jo "J"\\a.ARW.part')
+    assert(cfg:find('header = "x-api-key: k\\"ey"', 1, true))
+    assert(cfg:find('output = "C:\\\\Users\\\\Jo \\"J\\"\\\\a.ARW.part"', 1, true))
+    assert(cfg:find("\nfail\n", 1, true))
+    local cmd = Curl.command("/usr/bin/curl", "/tmp/x.cfg", "/tmp/x.err")
+    assert(cmd == '"/usr/bin/curl" -q --config "/tmp/x.cfg" 2>"/tmp/x.err"' and not cmd:find("k", 1, true))
+end)
+test("album import downloads every asset, de-duplicates names and survives failures", function()
+    package.loaded.ImportServiceProvider = nil
+    local Import = require("ImportServiceProvider")
+    local downloadAlbumAssets = assert(upvalue(Import.loadAlbumPhotos, "downloadAlbumAssets"))
+    LrTasks.startAsyncTask = function(fn)
+        fn()
+    end
+    LrProgressScope = function()
+        return {
+            isCanceled = function()
+                return false
+            end,
+            setPortionComplete = function() end,
+            setCaption = function() end,
+            done = function() end,
+        }
+    end
+    LrPathUtils = {
+        child = function(dir, leaf)
+            return dir .. "/" .. leaf
+        end,
+        extension = function(name)
+            return name:match("%.([^%.]+)$") or ""
+        end,
+        removeExtension = function(name)
+            return (name:gsub("%.[^%.]+$", ""))
+        end,
+    }
+    local dialog
+    LrDialogs = {
+        message = function(title)
+            dialog = title
+        end,
+    }
+    local written = {}
+    local fake = {
+        getAlbumAssets = function()
+            return {
+                { id = "1", originalFileName = "IMG_1.JPG" },
+                { id = "2", originalFileName = "img_1.jpg" },
+                { id = "3", originalFileName = "bad/name?.heic" },
+                { id = "4", originalFileName = "boom.jpg" },
+            }
+        end,
+        downloadAssetToFile = function(_, id, path)
+            if id == "4" then
+                error("network down")
+            end
+            written[#written + 1] = path
+            return true
+        end,
+        getAssetInfo = function(_, id)
+            if id == "3" then
+                return { livePhotoVideoId = "3v" }
+            elseif id == "3v" then
+                return { originalFileName = "bad_name_.mov" }
+            end
+            return {}
+        end,
+    }
+    assert(downloadAlbumAssets(fake, "album", "/import") == true)
+    table.sort(written)
+    local expected = { "/import/IMG_1.JPG", "/import/bad_name_.heic", "/import/bad_name_.mov", "/import/img_1-2.jpg" }
+    for i, path in ipairs(expected) do
+        assert(written[i] == path, tostring(written[i]) .. " ~= " .. path)
+    end
+    assert(dialog and dialog:find("1 of 5"), tostring(dialog))
+end)
+test("deleting a published collection trashes only assets nothing else uses (#157)", function()
+    catalog = baseCatalog()
+    local function pp(id)
+        return {
+            getRemoteId = function()
+                return id
+            end,
+            getPhoto = function()
+                return photo
+            end,
+        }
+    end
+    local deleting = {
+        localIdentifier = 21,
+        getPublishedPhotos = function()
+            return { pp("solo"), pp("shared"), pp("album") }
+        end,
+        getCollectionInfoSummary = function()
+            return { collectionSettings = { albumCreationStrategy = "collection" } }
+        end,
+    }
+    local sibling = {
+        localIdentifier = 22,
+        getPublishedPhotos = function()
+            return { pp("shared") }
+        end,
+    }
+    local service = {
+        localIdentifier = 1,
+        getPluginId = function()
+            return _PLUGIN.id
+        end,
+        getChildCollections = function()
+            return { deleting, sibling }
+        end,
+        getChildCollectionSets = function()
+            return {}
+        end,
+    }
+    catalog.getPublishServices = function()
+        return { service }
+    end
+    local calls = {}
+    local fake = {
+        checkConnectivity = function()
+            return true
+        end,
+        checkIfAlbumExists = function()
+            return true
+        end,
+        deleteAlbum = function(_, id)
+            calls.album = id
+            return true
+        end,
+        checkIfAssetIsInAnAlbum = function(_, id)
+            assert(calls.album, "the album must be deleted before membership is checked")
+            return id == "album"
+        end,
+        deleteAssets = function(_, ids)
+            calls.trashed = ids
+            return calls.fail ~= true
+        end,
+    }
+    local new = ImmichAPI.new
+    ImmichAPI.new = function()
+        return fake
+    end
+    LrProgressScope = function()
+        return { setPortionComplete = function() end, done = function() end }
+    end
+    local message
+    LrDialogs = {
+        message = function(title)
+            message = title
+        end,
+    }
+    local info = {
+        remoteId = "alb",
+        name = "c",
+        publishedCollection = deleting,
+        photoIds = { "solo", "shared", "album" },
+    }
+    local ok, err = pcall(PublishTask.deletePublishedCollection, { url = "u", apiKey = "k" }, info)
+    assert(ok, err)
+    assert(calls.album == "alb" and #calls.trashed == 1 and calls.trashed[1] == "solo" and message)
+    calls = { fail = true }
+    ok = pcall(PublishTask.deletePublishedCollection, { url = "u", apiKey = "k" }, info)
+    ImmichAPI.new = new
+    assert(not ok, "a failed trash request must be reported so Lightroom can revert")
 end)
 print("Passed " .. count .. " regression tests")
