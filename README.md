@@ -34,6 +34,10 @@ Currently, I am looking for co-maintainers, since I've got too many projects at 
   - Uses temporary files and cleans them up after uploads.
   - Skips failed renders and continues with the rest of the queue.
 
+- **Updates from GitHub**
+  - Checks for a new release once a day when Lightroom Classic starts, and on demand from the
+    Plug-in Manager, then installs it in place after you confirm.
+
 ---
 
 ## Optional authoritative Lightroom synchronization

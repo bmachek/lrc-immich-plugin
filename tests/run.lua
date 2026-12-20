@@ -716,6 +716,35 @@ test("curl downloads keep the API key off the command line and quote paths", fun
     local cmd = Curl.command("/usr/bin/curl", "/tmp/x.cfg", "/tmp/x.err")
     assert(cmd == '"/usr/bin/curl" -q --config "/tmp/x.cfg" 2>"/tmp/x.err"' and not cmd:find("k", 1, true))
 end)
+test("updater reads Info.lua, picks the release ZIP and quotes the tar command", function()
+    local Updater = require("Updater")
+    local file = assert(io.open("immich-plugin.lrplugin/Info.lua"))
+    local info = file:read("*a")
+    file:close()
+    assert(Updater.infoField(info, "LrToolkitIdentifier") == _PLUGIN.id and Updater.infoVersion(info))
+    local url = Updater.infoField(info, "LrPluginInfoURL")
+    assert(url:match("github%.com/([^/]+/[^/]+)") == "bmachek/lrc-immich-plugin")
+    local release = Updater.parseRelease({
+        tag_name = "v4.10.0",
+        html_url = "https://github.com/o/r/releases/tag/v4.10.0",
+        body = "## What's Changed\r\n* Fix by @dev in https://github.com/o/r/pull/1\r\n\r\n"
+            .. "**Full Changelog**: https://github.com/o/r/compare/v4.9.0...v4.10.0",
+        assets = {
+            { name = "notes.txt", browser_download_url = "https://n" },
+            { name = "immich-plugin.lrplugin.zip", browser_download_url = "https://z" },
+        },
+    })
+    assert(release.zipUrl == "https://z" and release.notes == "## What's Changed\n* Fix")
+    assert(Updater.isNewer(release.version, Updater.parseVersion("4.9.3")))
+    assert(not Updater.isNewer(Updater.parseVersion("v4.6"), Updater.parseVersion("4.6.0")))
+    assert(Updater.parseRelease({ tag_name = "v4.7.0", assets = {} }) == nil)
+    local cmd = Updater.extractCommand("/usr/bin/tar", "/tmp/a.zip", "/Users/Jo's $HOME")
+    assert(cmd == [['/usr/bin/tar' -xf '/tmp/a.zip' -C '/Users/Jo'\''s $HOME']])
+    WIN_ENV = true
+    cmd = Updater.extractCommand("C:\\Windows\\System32\\tar.exe", "C:\\T\\a.zip", "D:\\LR Plugins\\.u")
+    WIN_ENV = nil
+    assert(cmd == [[""C:\Windows\System32\tar.exe" -xf "C:\T\a.zip" -C "D:\LR Plugins\.u""]])
+end)
 test("album import downloads every asset, de-duplicates names and survives failures", function()
     package.loaded.ImportServiceProvider = nil
     local Import = require("ImportServiceProvider")

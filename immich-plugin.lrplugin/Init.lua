@@ -45,3 +45,5 @@ end
 if _G.prefs.importPath == nil then
     _G.prefs.importPath = LrPathUtils.child(LrPathUtils.getStandardFilePath("pictures"), "Immich Import")
 end
+
+require("Updater").checkAtStartup()

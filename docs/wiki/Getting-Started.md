@@ -26,7 +26,7 @@ For best results, create a dedicated API key for this plug‑in and restrict it 
 4. Browse to the downloaded `immich-plugin.lrplugin` folder and select it.
 5. Confirm that `lrc-immich-plugin` appears in the list with a green status indicator (no errors).
 
-You can remove or update the plug‑in later by using the same **Plug‑in Manager…** dialog.
+You can remove the plug‑in later by using the same **Plug‑in Manager…** dialog. The plug‑in updates itself: see **Plug‑in Updates** on the **Configuration** page.
 
 ---
 
