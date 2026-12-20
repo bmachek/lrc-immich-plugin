@@ -1,4 +1,5 @@
 require("ImmichAPI")
+local Updater = require("Updater")
 
 PluginInfoDialogSections = {}
 
@@ -10,12 +11,37 @@ function PluginInfoDialogSections.startDialog(propertyTable)
     propertyTable.fullKeywordSync = prefs.fullKeywordSync == true
     propertyTable.mirrorCatalogTags = prefs.mirrorCatalogTags == true
     propertyTable.sharePrimaryAcrossServices = prefs.sharePrimaryAcrossServices == true
+    propertyTable.checkForUpdates = prefs.checkForUpdates ~= false
+    propertyTable.updateStatus = ""
 end
 
 function PluginInfoDialogSections.sectionsForBottomOfDialog(f, propertyTable)
     local bind = LrView.bind
 
     return {
+        {
+            bind_to_object = propertyTable,
+            title = "Immich Plugin Updates",
+            f:checkbox({
+                title = "Check for updates when Lightroom Classic starts",
+                value = bind("checkForUpdates"),
+            }),
+            f:row({
+                spacing = f:control_spacing(),
+                f:push_button({
+                    title = "Check for updates now",
+                    action = function()
+                        LrTasks.startAsyncTask(function()
+                            Updater.checkNow(propertyTable)
+                        end)
+                    end,
+                }),
+                f:static_text({
+                    title = bind("updateStatus"),
+                    fill_horizontal = 1,
+                }),
+            }),
+        },
         {
             bind_to_object = propertyTable,
             title = "Lightroom as source of truth",
@@ -81,6 +107,7 @@ function PluginInfoDialogSections.sectionsForBottomOfDialog(f, propertyTable)
 end
 
 function PluginInfoDialogSections.endDialog(propertyTable)
+    prefs.checkForUpdates = propertyTable.checkForUpdates
     prefs.fullKeywordSync = propertyTable.fullKeywordSync
     prefs.mirrorCatalogTags = propertyTable.mirrorCatalogTags
     prefs.sharePrimaryAcrossServices = propertyTable.sharePrimaryAcrossServices

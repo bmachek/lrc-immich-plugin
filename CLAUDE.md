@@ -40,6 +40,7 @@ There is no build step — the plugin runs directly from `immich-plugin.lrplugin
 - **`MetadataTask.lua`** / **`MetadataProvider.lua`** — Store/expose Immich asset IDs on photos via plugin metadata (`photo:setPropertyForPlugin`).
 - **`util.lua`** — Table helpers, API key sanitization, edit detection, file extension checks, log path detection.
 - **`ErrorHandler.lua`** — Centralized error dialogs.
+- **`Updater.lua`** — Checks GitHub for a newer release (daily at startup, or from the Plug-in Manager) and installs its ZIP in place of the plug-in folder.
 - **`JSON.lua`** / **`inspect.lua`** — External libs for JSON encode/decode and debug printing.
 
 ### Lightroom SDK Patterns Used Throughout

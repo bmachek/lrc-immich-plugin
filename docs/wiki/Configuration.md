@@ -126,6 +126,14 @@ The plug‑in stores the Immich asset ID on each Lightroom photo so later export
 
 To clear an assigned Immich asset ID, select the affected photos in Lightroom and choose **Library → Plug‑in Extras → Reset Immich IDs for selected photos**. After confirmation, the command clears only the stored Immich asset ID from the Lightroom catalog. It does not modify or delete anything on the Immich server. The next export or publish will upload the photo as a new asset.
 
+### Plug‑in Updates
+
+When Lightroom Classic starts, the plug‑in checks GitHub for a new release, at most once a day. If one is available, it shows the release notes and offers **Install**, **Later** or **Skip This Version**. **Install** downloads the release, replaces the plug‑in folder in place and keeps the installed version if any step fails. Restart Lightroom Classic afterwards to load the new version.
+
+In the **Plug‑in Manager**, under **Immich Plugin Updates**, you can turn the startup check off or click **Check for updates now**.
+
+Installing needs the `tar` command that ships with macOS and Windows 10 or later, and write access to the folder that contains the plug‑in. A plug‑in loaded from a Git checkout is never replaced; update it with Git.
+
 ### Plug‑in Preferences (Logging)
 
 A **Logging** toggle is available in Lightroom's **Plug‑in Manager** under the plug‑in entry. When enabled, the plug‑in writes a log file to Lightroom's standard log directory. Disable it during normal use to avoid filling up disk space with log data.
