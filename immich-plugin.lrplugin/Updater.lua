@@ -107,15 +107,11 @@ local function fetchLatestRelease()
     if not installed or not repository then
         return nil, "Info.lua names no version or GitHub repository."
     end
-    local body, headers = LrHttp.get(
-        "https://api.github.com/repos/" .. repository .. "/releases/latest",
-        {
-            { field = "Accept", value = "application/vnd.github+json" },
-            { field = "User-Agent", value = _PLUGIN.id },
-            { field = "Cache-Control", value = "no-cache" },
-        },
-        30
-    )
+    local body, headers = LrHttp.get("https://api.github.com/repos/" .. repository .. "/releases/latest", {
+        { field = "Accept", value = "application/vnd.github+json" },
+        { field = "User-Agent", value = _PLUGIN.id },
+        { field = "Cache-Control", value = "no-cache" },
+    }, 30)
     if not headers or headers.status ~= 200 then
         local status = headers and (headers.status or (headers.error and headers.error.name))
         return nil, "GitHub request failed (" .. tostring(status) .. ")."
