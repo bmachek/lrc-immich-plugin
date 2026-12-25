@@ -317,9 +317,11 @@ local function fixture(shared, otherOwner)
                 return self.id
             end,
             setRemoteId = function(self, v)
+                assert(catalog.hasWriteAccess, "must be called from within a withWriteAccessDo block")
                 self.id = v
             end,
             setRemoteUrl = function(self, v)
+                assert(catalog.hasWriteAccess, "must be called from within a withWriteAccessDo block")
                 self.url = v
             end,
         }
@@ -353,8 +355,15 @@ local function fixture(shared, otherOwner)
     catalog.getPublishServices = function()
         return { service, other }
     end
+    -- As in Lightroom, private write access does not cover published-photo records (#166).
     catalog.withPrivateWriteAccessDo = function(_, fn)
         fn()
+    end
+    catalog.withWriteAccessDo = function(self, name, fn)
+        assert(type(name) == "string" and type(fn) == "function")
+        self.hasWriteAccess = true
+        fn()
+        self.hasWriteAccess = false
     end
     local api = { url = "https://server", userId = "owner", uploaded = 0, replaced = 0 }
     function api:doGetRequestAllow404(path)
@@ -437,7 +446,7 @@ test("catalog failures stop publication instead of silently creating new assets"
 end)
 test("a sibling write timeout is a failed publication with recoverable canonical ID", function()
     local api, index = fixture(false)
-    catalog.withPrivateWriteAccessDo = function() end
+    catalog.withWriteAccessDo = function() end
     local id, err = upload(api, { publishedPhotoId = "live" }, photo, "file", nil, index)
     assert(not id and err:find("Timed out") and Identity.get(api, index, photo) == "new-id")
 end)
