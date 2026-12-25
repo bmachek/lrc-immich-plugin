@@ -265,9 +265,10 @@ local function syncSiblingPublishedIds(immich, publishedIdIndex, photo, assetId)
     local assetUrl = immich:getAssetUrl(assetId)
     local updated = 0
     local ok, err = LrTasks.pcall(function()
-        -- Timeout so the call waits for the catalog lock held by the running publish
-        -- instead of failing immediately.
-        catalog:withPrivateWriteAccessDo(function()
+        -- Published-photo records need full write access; Lightroom rejects setRemoteId and
+        -- setRemoteUrl inside withPrivateWriteAccessDo (#166). Timeout so the call waits for
+        -- the catalog lock held by the running publish instead of failing immediately.
+        catalog:withWriteAccessDo("Update published photo info", function()
             for _, publishedPhoto in ipairs(stale) do
                 publishedPhoto:setRemoteId(assetId)
                 if assetUrl then
